@@ -293,7 +293,9 @@ def test_retry_redraws_only_the_named_tiles():
     src = _poster()
     cfg = UpscaleConfig(tile_sizes=["1024x1024"], retries=0, refine=False)
     first = asyncio.run(upscale_mod.upscale(src, scale=2.0, cfg=cfg, redraw=_bad_at("1-2")))
-    assert first.unaligned_tiles == ["1-2"]
+    # Noise either cannot be registered or deviates everywhere; either way it is not trusted.
+    assert first.tiles["1-2"].status in (upscale_mod.UNALIGNED, upscale_mod.DEVIATED)
+    assert first.tiles["1-2"].patched > 0.95
     assert upscale_mod.tiles_worth_retrying(first.tiles) == ["1-2"]
 
     calls = []
@@ -309,7 +311,7 @@ def test_retry_redraws_only_the_named_tiles():
     assert len(calls) == 1 and "第 1 行第 2 列" in calls[0]
     # It failed last time, so the prompt says so from the first attempt.
     assert upscale_mod.RETRY_PROMPT in calls[0]
-    assert again.redrawn == ["1-2"] and not again.unaligned_tiles
+    assert again.redrawn == ["1-2"] and again.tiles["1-2"].status == upscale_mod.REDRAWN
     for label, tile in first.tiles.items():
         if label != "1-2":
             assert again.tiles[label] is tile
@@ -610,7 +612,7 @@ def _edge_error(result, src, plan) -> float:
 
 def test_areas_cut_by_the_grid_are_recut_locally():
     src = _poster()
-    base = UpscaleConfig(tile_sizes=["1024x1024"], retries=0, refine_max_tiles=16)
+    base = UpscaleConfig(tile_sizes=["1024x1024"], retries=0, refine_max_tiles=16, text_aware=False)
     plain = asyncio.run(upscale_mod.upscale(
         src, scale=2.0, cfg=base.model_copy(update={"refine": False}), redraw=_edge_garbling_model(),
     ))
@@ -636,7 +638,7 @@ def test_areas_cut_by_the_grid_are_recut_locally():
 
 def test_recut_budget_and_switch():
     src = _poster()
-    cfg = UpscaleConfig(tile_sizes=["1024x1024"], retries=0, refine_max_tiles=1)
+    cfg = UpscaleConfig(tile_sizes=["1024x1024"], retries=0, refine_max_tiles=1, text_aware=False)
     model = _edge_garbling_model()
     result = asyncio.run(upscale_mod.upscale(src, scale=2.0, cfg=cfg, redraw=model))
     assert sum("整图横向" in p for p in model.prompts) <= 1
@@ -649,8 +651,8 @@ def test_recut_budget_and_switch():
 
 
 def test_recut_pieces_survive_a_retry_of_other_tiles(tmp_path):
-    src = _poster()
-    cfg = UpscaleConfig(tile_sizes=["1024x1024"], retries=0, refine_max_tiles=16)
+    src = _poster(1400, 640)  # three columns: a piece can sit away from the far tiles
+    cfg = UpscaleConfig(tile_sizes=["1024x1024"], retries=0, refine_max_tiles=16, text_aware=False)
     first = asyncio.run(upscale_mod.upscale(src, scale=2.0, cfg=cfg, redraw=_edge_garbling_model()))
     out = tmp_path / "out.png"
     first.image.save(out)
@@ -682,3 +684,72 @@ def test_recut_pieces_survive_a_retry_of_other_tiles(tmp_path):
     assert all(refine_mod.intersect(p.box, rect) for p in again.patches if not any(p is q for q in away))
     grid_calls = [p for p in model.prompts if "整图横向" not in p]
     assert len(grid_calls) == 1
+
+
+# --- text-aware tiling ------------------------------------------------------------------
+
+textmap = sys.modules[f"{pkg.__name__}.backend.textmap"]
+
+
+def _text_page(w=640, h=560) -> Image.Image:
+    """Full-width lines of text with gaps between them, plus a two-column block."""
+    from PIL import ImageFont
+
+    img = Image.new("RGB", (w, h), (240, 236, 228))
+    draw = ImageDraw.Draw(img)
+    font = ImageFont.load_default(size=22)
+    for i, y in enumerate(range(20, h - 30, 34)):
+        if i % 4 == 3:
+            draw.text((24, y), "Left column %02d" % i, font=font, fill=(30, 30, 30))
+            draw.text((w // 2 + 40, y), "Right col %02d" % i, font=font, fill=(30, 30, 30))
+        else:
+            draw.text((24, y), "Sweet tile text line %02d keeps going right" % i, font=font, fill=(30, 30, 30))
+    return img
+
+
+def test_text_lines_are_found_and_aware_tiles_stay_on_the_size_grid():
+    page = _text_page()
+    text = textmap.detect_text(page)
+    assert len(text.polygons) >= 14 and 12 <= text.line_height <= 40
+    even = tiling.plan_tiles(page.width, page.height, 2.0, ["1024x1024"], 0.15)
+    aware = tiling.plan_tiles(
+        page.width, page.height, 2.0, ["1024x1024"], 0.15,
+        cost=textmap.cut_cost(page, text), edge_guard=upscale_mod.edge_guard(text, 2.0),
+    )
+    assert len(aware.tiles) == len(even.tiles) > 1
+    covered = np.zeros((aware.out_h, aware.out_w), bool)
+    for t in aware.tiles:
+        # Whole multiples of the model's size grid and above its minimum: no resampling of the redraw.
+        assert t.w % 16 == 0 and t.h % 16 == 0 and t.w * t.h >= tiling.MIN_REQUEST_PIXELS
+        assert (t.request_w, t.request_h) == (t.w, t.h)
+        covered[t.y:t.y + t.h, t.x:t.x + t.w] = True
+    assert covered.all()
+
+
+def test_plan_axis_moves_cuts_into_gaps():
+    profile = np.ones(1800, np.float32)
+    profile[880:960] = 0.0  # one clear gutter
+    spans = tiling.plan_axis(1800, 1024, 160, 2, profile, edge_guard=32)
+    (s0, e0), (s1, e1) = spans
+    assert (s0, e1) == (0, 1800) and e0 - s1 >= 160
+    assert 880 <= s1 < 960 or 880 <= e0 <= 960
+    assert all((e - s) % 16 == 0 for s, e in spans)
+
+
+def test_seam_takes_glyphs_near_a_cut_from_the_other_tile():
+    h, ov = 120, 160
+    rng = np.random.default_rng(0)
+    base = rng.uniform(100, 140, (h, ov, 3)).astype(np.float32)
+    a, b = base.copy(), base.copy()
+    # A text line crosses the overlap. The two tiles drew it a little differently, except
+    # right at ``a``'s cut (its right edge), where ``a`` stretched a glyph into what happens
+    # to match ``b`` best: the cheapest seam would take that glyph from ``a``.
+    a[40:80, 120:150] = 20.0
+    b[40:80, :150] = a[40:80, :150] + 30.0
+    text = np.zeros((h, ov), np.float32)
+    text[40:80, :] = 1.0
+    plain = tiling._seam_mask(a, b, 2.0)
+    guarded = tiling._seam_mask(a, b, 2.0, text=text, edge_guard=48)
+    # Without the guard the cheapest seam keeps a's stretched glyph; with it, b supplies it.
+    assert plain[40:80, 125:145].mean() < 0.5
+    assert guarded[40:80, 125:145].mean() > 0.9

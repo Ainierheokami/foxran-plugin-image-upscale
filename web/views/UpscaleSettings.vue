@@ -65,6 +65,7 @@
         <label><span>最多块数</span><input v-model.number="cfg.max_tiles" type="number" min="1" max="64" @input="touch" /><small>{{ desc('max_tiles') }}</small></label>
         <label><span>输出像素上限（百万）</span><input :value="megapixels" type="number" step="1" min="1" max="200" @input="setMegapixels(($event.target as HTMLInputElement).valueAsNumber)" /><small>{{ desc('max_output_pixels') }}</small></label>
         <label><span>并发块数</span><input v-model.number="cfg.max_concurrency" type="number" min="1" max="16" @input="touch" /><small>{{ desc('max_concurrency') }}</small></label>
+        <label class="ihu-switch ihu-wide"><span><b>按文字切块</b><small>{{ desc('text_aware') }}</small></span><input v-model="cfg.text_aware" type="checkbox" @change="touch" /></label>
       </AdapterFormSection>
 
       <AdapterFormSection index="03" title="重试与修正" description="模型重绘后的对齐、偏差检测和校色。默认值来自实机调试，一般不用改。" :icon="Wrench">

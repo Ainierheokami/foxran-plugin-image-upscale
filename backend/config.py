@@ -31,6 +31,11 @@ class UpscaleConfig(BaseModel):
     max_output_pixels: int = Field(40_000_000, description="输出总像素上限；超出时自动降低倍率。")
     max_concurrency: int = Field(3, description="同时请求模型的切块数。")
     retries: int = Field(1, description="单块失败或与原图偏差过大时自动重绘的次数（每块单独计算，只重绘这一块）。")
+    text_aware: bool = Field(
+        True,
+        description="按文字切块：先用本地文字检测模型找出图里的文字行，切口尽量落在行与行、栏与栏之间的空白处，"
+        "拼缝也不从切块边缘附近取字，避免被切开的字被模型拉伸变形。",
+    )
     align: bool = Field(True, description="是否把模型重绘的切块对齐回原图位置。")
     local_flow: bool = Field(True, description="整体对齐后，若整块仍有明显挪动（位移中位数 ≥ 3 像素），再用光流修正局部挪动。")
     layout_threshold: float = Field(40.0, description="结构相关性下降超过多少（0~100）算内容挪位或丢失；只比较结构，颜色和明暗变化不算。")

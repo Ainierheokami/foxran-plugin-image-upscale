@@ -17,7 +17,7 @@ Boxes are ``(x0, y0, x1, y1)`` in output pixels, end-exclusive.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -119,19 +119,27 @@ def group_for_pieces(errors: Sequence[Box], tile_sizes: Sequence[str], margin: i
 
 def seam_conflicts(
     plan: TilePlan, images: Dict[Tuple[int, int], np.ndarray], skip: Sequence[Tuple[int, int]], scale: float, threshold: float,
+    edge_guard: int = 0,
 ) -> List[Box]:
     """Areas inside each overlap where the two neighbouring tiles drew different content.
 
     Both may be close enough to the blurry original to pass on their own and
     still disagree with each other, typically where the boundary cut a line
     of text in two. Compared like :func:`deviation_mask`, on structure only.
+    With ``edge_guard`` the bands that close to either tile's cut are left
+    out: the seam keeps text there out of the tile that was cut (see
+    :func:`tiling._seam_mask`), so what each tile made of the cut glyphs
+    never reaches the output and is no reason to redraw.
     """
     tiles = {(t.row, t.col): t for t in plan.tiles}
     boxes: List[Box] = []
     for (row, col), tile in tiles.items():
         if (row, col) in skip:
             continue
-        for other_pos in ((row, col + 1), (row + 1, col)):
+        # The next tile in the row, and every tile of the next row it overlaps
+        # (rows may place their columns differently).
+        neighbours = [(row, col + 1)] + [pos for pos in tiles if pos[0] == row + 1]
+        for other_pos in neighbours:
             other = tiles.get(other_pos)
             if other is None or other_pos in skip:
                 continue
@@ -142,6 +150,12 @@ def seam_conflicts(
             if overlap is None:
                 continue
             x0, y0, x1, y1 = overlap
+            if edge_guard > 0:
+                # Every side of an overlap is one tile's cut unless it is the image border.
+                cut_x = min(edge_guard, max(0, (x1 - x0) // 2 - 8))
+                cut_y = min(edge_guard, max(0, (y1 - y0) // 2 - 8))
+                x0, x1 = x0 + (cut_x if x0 > 0 else 0), x1 - (cut_x if x1 < plan.out_w else 0)
+                y0, y1 = y0 + (cut_y if y0 > 0 else 0), y1 - (cut_y if y1 < plan.out_h else 0)
             a = images[(row, col)][y0 - tile.y:y1 - tile.y, x0 - tile.x:x1 - tile.x]
             b = images[other_pos][y0 - other.y:y1 - other.y, x0 - other.x:x1 - other.x]
             weight, ratio = deviation_mask(a, b, scale, threshold)
@@ -150,10 +164,19 @@ def seam_conflicts(
     return boxes
 
 
-def edge_energy(reference: np.ndarray) -> np.ndarray:
-    """Gradient magnitude of the original: high on text and detail, low on flat areas."""
+def edge_energy(reference: np.ndarray, text_mask: Optional[Callable[[Box], np.ndarray]] = None) -> np.ndarray:
+    """Gradient magnitude of the original: high on text and detail, low on flat areas.
+
+    With ``text_mask`` detected text lines count as solid, gaps between
+    characters included, so a piece edge does not slip between two glyphs
+    of a line and still cut the line.
+    """
     gray = cv2.cvtColor(np.clip(reference, 0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
-    return np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)) + np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    energy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)) + np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
+    if text_mask is not None:
+        h, w = energy.shape
+        energy += text_mask((0, 0, w, h)) * float(np.percentile(energy, 99) + 1.0)
+    return energy
 
 
 def _window_means(profile: np.ndarray, band: int) -> np.ndarray:
@@ -196,6 +219,28 @@ def snap_to_quiet(box: Box, energy: np.ndarray, search: int, band: int) -> Box:
     return x0, y0, x1, y1
 
 
+def snap_to_grid(box: Box, width: int, height: int, multiple: int = 16) -> Box:
+    """Grow ``box`` to whole multiples of ``multiple`` px (the model's size grid), staying inside the image.
+
+    The model then returns the piece at exactly its size, with no resampling
+    that would soften it against its neighbours.
+    """
+    x0, y0, x1, y1 = box
+
+    def axis(a: int, b: int, limit: int) -> Tuple[int, int]:
+        size = min(limit, -(-(b - a) // multiple) * multiple)
+        if size == limit:
+            return 0, limit
+        extra = size - (b - a)
+        b = min(limit, b + extra)
+        a = b - size
+        return a, b
+
+    x0, x1 = axis(x0, x1, width)
+    y0, y1 = axis(y0, y1, height)
+    return x0, y0, x1, y1
+
+
 def _fit(box: Box, w: int, h: int, width: int, height: int) -> Box:
     """A ``w`` x ``h`` box centred on ``box``, kept inside the image."""
     w, h = min(w, width), min(h, height)
@@ -228,27 +273,33 @@ def plan_pieces(
 
 def piece_alpha(
     piece: Box, error: Box, bad: Optional[np.ndarray], width: int, height: int, band: int, feather: float,
+    blend: Optional[Box] = None,
 ) -> np.ndarray:
     """How much of a redrawn piece goes into the output.
 
-    Ramps from 0 to 1 over ``band`` px at every edge not on the image border.
-    Inside the error area the piece is taken as it is (where it deviated
-    itself it already holds the interpolated original, which beats a broken
-    first pass); around it, only where the piece itself matches the original.
+    Only the ``blend`` box (default: the whole piece) is used; the piece
+    reaches past it so that its own cut, where the model stretches or
+    finishes half-seen glyphs and shapes, never shows. The weight ramps from
+    0 to 1 over ``band`` px inward from every ``blend`` edge not on the image
+    border. Inside the error area the piece is taken as it is (where it
+    deviated itself it already holds the interpolated original, which beats
+    a broken first pass); around it, only where the piece itself matches the
+    original.
     """
     x0, y0, x1, y1 = piece
     h, w = y1 - y0, x1 - x0
+    bx0, by0, bx1, by1 = blend if blend is not None else piece
 
-    def ramp(n: int, open_start: bool, open_end: bool) -> np.ndarray:
-        pos = np.arange(n, dtype=np.float32) + 0.5
-        r = np.ones(n, np.float32)
-        if open_start:
-            r = np.minimum(r, pos / band)
-        if open_end:
-            r = np.minimum(r, (n - pos) / band)
-        return np.clip(r, 0.0, 1.0)
+    def ramp(n: int, origin: int, lo: int, hi: int, limit: int) -> np.ndarray:
+        pos = np.arange(n, dtype=np.float32) + 0.5 + origin
+        r = ((pos >= lo) & (pos < hi)).astype(np.float32)
+        if lo > 0:
+            r = np.minimum(r, np.clip((pos - lo) / band, 0.0, 1.0))
+        if hi < limit:
+            r = np.minimum(r, np.clip((hi - pos) / band, 0.0, 1.0))
+        return r
 
-    alpha = ramp(h, y0 > 0, y1 < height)[:, None] * ramp(w, x0 > 0, x1 < width)[None, :]
+    alpha = ramp(h, y0, by0, by1, height)[:, None] * ramp(w, x0, bx0, bx1, width)[None, :]
     if bad is None:
         return alpha
     inside = np.zeros((h, w), np.float32)
@@ -259,6 +310,30 @@ def piece_alpha(
             inside = cv2.GaussianBlur(inside, (0, 0), feather)
     trust = np.maximum(inside, 1.0 - np.clip(bad, 0.0, 1.0))
     return alpha * trust
+    inside = np.zeros((h, w), np.float32)
+    hit = intersect(piece, error)
+    if hit is not None:
+        inside[hit[1] - y0:hit[3] - y0, hit[0] - x0:hit[2] - x0] = 1.0
+        if feather > 0:
+            inside = cv2.GaussianBlur(inside, (0, 0), feather)
+    trust = np.maximum(inside, 1.0 - np.clip(bad, 0.0, 1.0))
+    alpha = alpha * trust
+    if text is not None and edge_guard > 0 and text.any():
+        def near(n: int, open_start: bool, open_end: bool) -> np.ndarray:
+            pos = np.arange(n, dtype=np.float32) + 0.5
+            r = np.zeros(n, np.float32)
+            if open_start:
+                r = np.maximum(r, 1.0 - pos / edge_guard)
+            if open_end:
+                r = np.maximum(r, 1.0 - (n - pos) / edge_guard)
+            return np.clip(r, 0.0, 1.0)
+
+        risk = np.maximum(near(h, y0 > 0, y1 < height)[:, None], near(w, x0 > 0, x1 < width)[None, :])
+        risk = np.clip(risk * 2.0, 0.0, 1.0) * text
+        if feather > 0:
+            risk = cv2.GaussianBlur(risk, (0, 0), feather)
+        alpha = alpha * (1.0 - np.clip(risk, 0.0, 1.0))
+    return alpha
 
 
 def apply_patch(canvas: np.ndarray, patch: Patch) -> np.ndarray:

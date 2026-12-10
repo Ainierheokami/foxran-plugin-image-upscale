@@ -34,8 +34,10 @@ from .refine import (
     piece_alpha,
     plan_pieces,
     seam_conflicts,
+    snap_to_grid,
     snap_to_quiet,
 )
+from .textmap import TextMap, cut_cost, detect_text
 from .tiling import (
     Tile,
     TilePlan,
@@ -174,15 +176,31 @@ def build_prompt(
     return "".join(parts)
 
 
-def choose_scale(src_w: int, src_h: int, requested: float, cfg: UpscaleConfig) -> tuple[float, TilePlan, bool]:
-    """Largest scale ≤ requested that fits ``max_tiles`` and ``max_output_pixels``."""
+def edge_guard(text: Optional[TextMap], scale: float) -> int:
+    """How far from a tile's cut (output px) its glyphs are not trusted: about one text line."""
+    if not text:
+        return 0
+    return max(16, int(round(1.2 * text.line_height * scale)))
+
+
+def choose_scale(
+    src_w: int, src_h: int, requested: float, cfg: UpscaleConfig,
+    cost: Optional[np.ndarray] = None, text: Optional[TextMap] = None,
+) -> tuple[float, TilePlan, bool]:
+    """Largest scale ≤ requested that fits ``max_tiles`` and ``max_output_pixels``.
+
+    With ``cost`` (see :func:`textmap.cut_cost`) tile edges are placed off the text.
+    """
     scale = min(max(requested, 1.0), max(cfg.max_scale, 1.0))
     reduced = scale < requested
     max_by_pixels = math.sqrt(max(cfg.max_output_pixels, 1) / (src_w * src_h))
     if scale > max_by_pixels:
         scale, reduced = max(1.0, max_by_pixels), True
     while True:
-        plan = plan_tiles(src_w, src_h, scale, cfg.tile_sizes, cfg.overlap_ratio)
+        plan = plan_tiles(
+            src_w, src_h, scale, cfg.tile_sizes, cfg.overlap_ratio,
+            cost=cost, edge_guard=edge_guard(text, scale),
+        )
         if len(plan.tiles) <= max(cfg.max_tiles, 1) or scale <= 1.0:
             return scale, plan, reduced
         scale, reduced = max(1.0, round(scale - 0.25, 2)), True
@@ -235,8 +253,14 @@ async def upscale(
     image.load()
     alpha = image.getchannel("A") if "A" in image.getbands() else None
     src = image.convert("RGB")
+    text: Optional[TextMap] = None
+    if cfg.text_aware:
+        text = await asyncio.to_thread(detect_text, src)
+        if text:
+            logger.info(f"[图片放大] 检测到 {len(text.polygons)} 行文字，切口和拼缝避开文字")
     if plan is None:
-        used_scale, plan, reduced = choose_scale(src.width, src.height, scale, cfg)
+        cost = await asyncio.to_thread(cut_cost, src, text) if cfg.text_aware else None
+        used_scale, plan, reduced = await asyncio.to_thread(choose_scale, src.width, src.height, scale, cfg, cost, text)
     else:
         used_scale, reduced = scale, False
         if (plan.src_w, plan.src_h) != src.size:
@@ -260,6 +284,8 @@ async def upscale(
     semaphore = asyncio.Semaphore(max(1, cfg.max_concurrency))
     done = 0
     scale_factor = (plan.scale_x + plan.scale_y) / 2
+    guard = edge_guard(text, scale_factor)
+    text_mask = (lambda box: text.mask(box, plan.scale_x, plan.scale_y)) if text else None
 
     async def run(tile: Tile) -> TileOutcome:
         nonlocal done
@@ -281,7 +307,9 @@ async def upscale(
     fresh = dict(zip((tile_label(t) for t in targets), await asyncio.gather(*(run(t) for t in targets))))
     outcomes = {tile_label(t): fresh.get(tile_label(t)) or previous[tile_label(t)] for t in plan.tiles}
     await report(86, "正在拼接")
-    merged = await asyncio.to_thread(stitch, plan, [o.image for o in outcomes.values()], cfg.seam_feather, ref_arr)
+    merged = await asyncio.to_thread(
+        stitch, plan, [o.image for o in outcomes.values()], cfg.seam_feather, ref_arr, text_mask, guard,
+    )
 
     patches: List[Patch] = []
     refine_failed = refine_skipped = 0
@@ -295,7 +323,7 @@ async def upscale(
         merged, new, refine_failed, refine_skipped = await _refine(
             merged, ref_arr, plan, outcomes, focus=focus,
             cfg=cfg, redraw=redraw, text_hint=text_hint, fixes=fixes, scale=scale_factor,
-            semaphore=semaphore, debug_dir=debug_dir, report=report,
+            semaphore=semaphore, debug_dir=debug_dir, report=report, text_mask=text_mask, guard=guard,
         )
         patches += new
 
@@ -378,24 +406,39 @@ async def _redraw_tile(
     return TileOutcome(image=best.image, status=status, patched=best.patched, regions=regions, weight=best.weight)
 
 
-def error_areas(plan: TilePlan, outcomes: Dict[str, TileOutcome], scale: float, cfg: UpscaleConfig) -> List[Box]:
+def error_areas(
+    plan: TilePlan, outcomes: Dict[str, TileOutcome], scale: float, cfg: UpscaleConfig, guard: int = 0,
+) -> List[Box]:
     """Where the first pass needs another go, merged into separate areas (output coordinates).
 
     That is every tile that failed or could not be aligned, every region a
     tile restored from the original, and every place inside an overlap
-    where the two neighbours drew different content.
+    where the two neighbours drew different content. With ``guard``,
+    regions lying mostly within that many px of a tile's cut are left out:
+    that is where the model mangles what it saw only half of, the
+    neighbour has the same content whole, and the seam keeps it from there.
     """
     by_label = {tile_label(t): t for t in plan.tiles}
     boxes: List[Box] = []
     broken = []
+    cut = min(guard, plan.overlap // 2)
     for label, outcome in outcomes.items():
         tile = by_label[label]
         if outcome.status in (FAILED, UNALIGNED):
             broken.append((tile.row, tile.col))
             boxes.append((tile.x, tile.y, tile.x + tile.w, tile.y + tile.h))
-        boxes += [(tile.x + x0, tile.y + y0, tile.x + x1, tile.y + y1) for x0, y0, x1, y1 in outcome.regions]
+        trusted = (
+            cut if tile.x > 0 else 0, cut if tile.y > 0 else 0,
+            tile.w - (cut if tile.x + tile.w < plan.out_w else 0), tile.h - (cut if tile.y + tile.h < plan.out_h else 0),
+        )
+        for region in outcome.regions:
+            inner = intersect(region, trusted)
+            if outcome.status not in (FAILED, UNALIGNED) and box_area(inner or (0, 0, 0, 0)) < 0.25 * box_area(region):
+                continue
+            x0, y0, x1, y1 = region
+            boxes.append((tile.x + x0, tile.y + y0, tile.x + x1, tile.y + y1))
     images = {(by_label[label].row, by_label[label].col): o.image for label, o in outcomes.items()}
-    boxes += seam_conflicts(plan, images, broken, scale, cfg.layout_threshold)
+    boxes += seam_conflicts(plan, images, broken, scale, cfg.layout_threshold, guard)
     return merge_boxes(boxes, max(0, cfg.refine_margin))
 
 
@@ -423,6 +466,8 @@ async def _refine(
     semaphore: asyncio.Semaphore,
     debug_dir: Optional[Path],
     report: Progress,
+    text_mask: Optional[Callable[[Box], np.ndarray]] = None,
+    guard: int = 0,
 ) -> Tuple[np.ndarray, List[Patch], int, int]:
     """Recut the first pass's error areas locally and blend the new pieces in.
 
@@ -430,22 +475,26 @@ async def _refine(
     Returns the canvas, the patches applied, how many pieces failed and how
     many areas were skipped for lack of budget.
     """
-    errors = await asyncio.to_thread(error_areas, plan, outcomes, scale, cfg)
+    errors = await asyncio.to_thread(error_areas, plan, outcomes, scale, cfg, guard)
     if focus is not None:
         errors = [e for e in errors if any(intersect(e, f) for f in focus)]
     if not errors:
         return merged, [], 0, 0
     margin = max(0, cfg.refine_margin)
     errors = group_for_pieces(errors, cfg.refine_tile_sizes, margin)
-    energy = await asyncio.to_thread(edge_energy, ref_arr)
+    energy = await asyncio.to_thread(edge_energy, ref_arr, text_mask)
     band = max(4, int(round(cfg.seam_feather * 2)))
+    # Each piece reaches this far past where it is blended in, so its own cut
+    # (where the model distorts what it saw only half of) stays out of the
+    # output. Without detected text, about a glyph's width.
+    reach = max(guard, int(round(16 * scale)))
     budget = max(0, cfg.refine_max_tiles)
-    jobs: List[Tuple[Box, Box]] = []
+    jobs: List[Tuple[Box, Box, Box]] = []
     skipped = 0
     # Biggest areas first: a broken tile matters more than a speck.
     for error in sorted(errors, key=box_area, reverse=True):
         needed = grow(error, margin, plan.out_w, plan.out_h)
-        if any(contains(_inner(box, band, plan), needed) for _, box in jobs):
+        if any(contains(_inner(blend, band, plan), needed) for _, _, blend in jobs):
             # Already inside a piece planned for a bigger area; it is used there wherever it matches the original.
             continue
         pieces = plan_pieces(error, plan.out_w, plan.out_h, cfg.refine_tile_sizes, cfg.refine_overlap_ratio, margin)
@@ -453,7 +502,10 @@ async def _refine(
             skipped += 1
             continue
         budget -= len(pieces)
-        jobs += [(error, snap_to_quiet(piece, energy, margin, band)) for piece in pieces]
+        for piece in pieces:
+            blend = snap_to_quiet(piece, energy, margin, band)
+            box = snap_to_grid(grow(blend, reach, plan.out_w, plan.out_h), plan.out_w, plan.out_h)
+            jobs.append((error, box, blend))
     if skipped:
         logger.info(f"[图片放大] {skipped} 处误差区域超出局部重绘上限（refine_max_tiles={cfg.refine_max_tiles}），保持原样")
     if not jobs:
@@ -474,14 +526,17 @@ async def _refine(
             debug_dir=debug_dir, fallback=True,
         )
 
-    results = await asyncio.gather(*(run(i, box) for i, (_, box) in enumerate(jobs)))
+    results = await asyncio.gather(*(run(i, box) for i, (_, box, _) in enumerate(jobs)))
     patches: List[Patch] = []
     failed = 0
-    for (error, box), outcome in zip(jobs, results):
+    for (error, box, blend), outcome in zip(jobs, results):
         if outcome.status in (FAILED, UNALIGNED):
             failed += 1
             continue
-        alpha = piece_alpha(box, error, outcome.weight, plan.out_w, plan.out_h, band, cfg.seam_feather)
+        alpha = piece_alpha(
+            box, error, outcome.weight, plan.out_w, plan.out_h, band, cfg.seam_feather,
+            blend,
+        )
         patch = Patch(box=box, error=error, image=outcome.image, alpha=alpha)
         merged = apply_patch(merged, patch)
         patches.append(patch)

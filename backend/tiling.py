@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -113,17 +113,138 @@ def _request_dims(w: int, h: int) -> Tuple[int, int]:
     return rw, rh
 
 
+def _window_mean(profile: np.ndarray, radius: int) -> np.ndarray:
+    """``out[p]`` is the mean of ``profile`` over ``[p - radius, p + radius]`` (clipped), for p in 0..len."""
+    n = len(profile)
+    sums = np.concatenate(([0.0], np.cumsum(profile, dtype=np.float64)))
+    p = np.arange(n + 1)
+    lo, hi = np.clip(p - radius, 0, n), np.clip(p + radius, 0, n)
+    return (sums[hi] - sums[lo]) / np.maximum(hi - lo, 1)
+
+
+def plan_axis(
+    length: int,
+    tile: int,
+    min_overlap: int,
+    count: int,
+    profile: np.ndarray,
+    *,
+    edge_guard: int,
+    step: int = SIZE_MULTIPLE,
+    min_ratio: float = 0.7,
+    min_length: int = 0,
+) -> Optional[List[Tuple[int, int]]]:
+    """Place ``count`` spans of at most ``tile`` px over ``length`` so their ends avoid costly lines.
+
+    ``profile[p]`` (``length`` values) is how bad a cut through line ``p`` is
+    (the share of it covered by text, plus a little detail). Every interior
+    span end is scored by the profile around it, and every overlap by its
+    quietest line at least ``edge_guard`` px from both of its ends: that is
+    where the seam can go without taking either tile's content from right
+    next to its cut. Spans may shrink to ``min_ratio`` of ``tile``; a slight
+    preference for full spans keeps them from shrinking for nothing, and
+    none gets shorter than ``min_length``. Span
+    lengths stay multiples of ``step`` (the model's size grid), so a tile
+    never has to be resampled to fit its request.
+    Returns ``(start, end)`` pairs, or None when no placement fits.
+    """
+    if count <= 1:
+        return [(0, length)] if length <= tile else None
+    tile = min(tile, length)
+    t_min = max(min_overlap * 2 + step, int(tile * min_ratio), -(-min_length // step) * step)
+    # Up to the shortest span: then the previous span always ends before this one does.
+    ov_max = t_min - step
+    if t_min > tile or ov_max < min_overlap:
+        return None
+    # Starts and ends on a grid from either side: the first spans from 0, the
+    # last from ``length``, keeping every span a whole number of steps.
+    pos = np.unique(np.concatenate((np.arange(0, length + 1, step), length - np.arange(0, length + 1, step))))
+    edge = _window_mean(profile, 3)
+    seam_line = _window_mean(profile, 2)
+    inf = float("inf")
+    size_weight = 0.05
+    last_j = len(pos) - 1
+
+    # f[j]: best cost of spans 0..layer with span ``layer`` ending at pos[j].
+    f = np.full(len(pos), inf)
+    for j, e in enumerate(pos):
+        if t_min <= e <= tile and e < length and e % step == 0:
+            f[j] = edge[e] + size_weight * (tile - e) / tile
+    back: List[Dict[int, Tuple[int, int]]] = [{}]
+    for layer in range(1, count):
+        last = layer == count - 1
+        # g[k]: best cost with span ``layer`` starting at pos[k], the previous one
+        # ending min_overlap..ov_max past it.
+        g = np.full(len(pos), inf)
+        g_prev = np.full(len(pos), -1, np.int64)
+        for k in range(1, last_j):
+            s = int(pos[k])
+            lo = int(np.searchsorted(pos, s + min_overlap))
+            hi = int(np.searchsorted(pos, s + ov_max, side="right"))
+            for j in range(lo, min(hi, last_j)):
+                if f[j] == inf:
+                    continue
+                a, b = s + edge_guard, int(pos[j]) - edge_guard
+                seam = float(seam_line[a:b + 1].min()) if b >= a else 1.0
+                cost = f[j] + seam
+                if cost < g[k]:
+                    g[k], g_prev[k] = cost, j
+        f_new = np.full(len(pos), inf)
+        layer_back: Dict[int, Tuple[int, int]] = {}
+        for j in ([last_j] if last else range(1, last_j)):
+            e = int(pos[j])
+            lo = int(np.searchsorted(pos, e - tile))
+            hi = int(np.searchsorted(pos, e - t_min, side="right"))
+            best, arg = inf, -1
+            for k in range(max(1, lo), hi):
+                if g[k] == inf or (e - int(pos[k])) % step:
+                    continue
+                cost = g[k] + edge[int(pos[k])] + size_weight * (tile - (e - int(pos[k]))) / tile
+                if cost < best:
+                    best, arg = cost, k
+            if arg < 0:
+                continue
+            f_new[j] = best + (0.0 if last else edge[e])
+            layer_back[j] = (arg, int(g_prev[arg]))
+        f = f_new
+        back.append(layer_back)
+    if f[last_j] == inf:
+        return None
+    spans: List[Tuple[int, int]] = []
+    j = last_j
+    for layer in range(count - 1, 0, -1):
+        k, prev = back[layer][j]
+        spans.append((int(pos[k]), int(pos[j])))
+        j = prev
+    spans.append((0, int(pos[j])))
+    return spans[::-1]
+
+
+def _profile(values: np.ndarray, length: int) -> np.ndarray:
+    """Resample a source-pixel profile to ``length`` output pixels."""
+    src = np.arange(len(values)) + 0.5
+    out = (np.arange(length) + 0.5) * len(values) / length
+    return np.interp(out, src, values).astype(np.float32)
+
+
 def plan_tiles(
     src_w: int,
     src_h: int,
     scale: float,
     tile_sizes: Sequence[str],
     overlap_ratio: float,
+    cost: Optional[np.ndarray] = None,
+    edge_guard: int = 0,
 ) -> TilePlan:
     """Pick the sweet-spot tile size that covers the output with the fewest tiles.
 
-    Ties prefer the plan whose tightest overlap is widest (easier seams), then
-    the one asking the model for fewer pixels.
+    Without ``cost`` tiles are spread evenly; ties prefer the plan whose
+    tightest overlap is widest (easier seams), then the one asking the model
+    for fewer pixels. With ``cost`` (per source pixel, how bad a tile edge
+    through it is; see :func:`textmap.cut_cost`) rows are placed so their
+    edges miss text lines, each row places its own columns the same way
+    (columns of different rows need not line up), and among plans with the
+    fewest tiles the one cutting the least text wins.
     """
     if src_w <= 0 or src_h <= 0:
         raise ValueError("图片尺寸无效")
@@ -151,12 +272,64 @@ def plan_tiles(
             tile_w=real_w, tile_h=real_h, overlap=overlap,
             rows=len(ys), cols=len(xs), tiles=tiles,
         )
-        key = (len(tiles), -min_overlap, rw * rh * len(tiles))
+        cut = 0.0
+        if cost is not None and len(tiles) > 1:
+            placed = _place_by_cost(plan, cost, edge_guard)
+            if placed is not None:
+                plan, cut = placed
+        key = (len(tiles), round(cut, 2), -min_overlap, rw * rh * len(tiles))
         if best is None or key < best[0]:
             best = (key, plan)
     if best is None:
         raise ValueError("没有配置可用的切块尺寸")
     return best[1]
+
+
+def _place_by_cost(plan: TilePlan, cost: np.ndarray, edge_guard: int) -> Optional[Tuple[TilePlan, float]]:
+    """Move the even grid's rows, then each row's own columns, onto cheap lines (same tile count).
+
+    Returns the plan and how much text its edges still cut, or None when
+    the tiles cannot be moved (the even grid then stays).
+    """
+    sh, sw = cost.shape
+    guard = min(edge_guard, plan.overlap // 3)
+    row_profile = _profile(cost.mean(axis=1), plan.out_h)
+    # A tile below the model's minimum request gets drawn larger and resampled back: shrink no further than that.
+    rows = plan_axis(
+        plan.out_h, plan.tile_h, plan.overlap, plan.rows, row_profile, edge_guard=guard,
+        min_length=-(-MIN_REQUEST_PIXELS // plan.tile_w),
+    )
+    if rows is None:
+        return None
+    total = _cut_cost(rows, row_profile, plan.out_h)
+    tiles: List[Tile] = []
+    for r, (y0, y1) in enumerate(rows):
+        s0 = min(sh - 1, int(y0 * sh / plan.out_h))
+        s1 = max(s0 + 1, int(math.ceil(y1 * sh / plan.out_h)))
+        col_profile = _profile(cost[s0:s1].mean(axis=0), plan.out_w)
+        cols = plan_axis(
+            plan.out_w, plan.tile_w, plan.overlap, plan.cols, col_profile, edge_guard=guard,
+            min_length=-(-MIN_REQUEST_PIXELS // (y1 - y0)),
+        )
+        if cols is None:
+            return None
+        total += _cut_cost(cols, col_profile, plan.out_w) * (y1 - y0) / plan.out_h
+        for c, (x0, x1) in enumerate(cols):
+            rw, rh = _request_dims(x1 - x0, y1 - y0)
+            tiles.append(Tile(row=r, col=c, x=x0, y=y0, w=x1 - x0, h=y1 - y0, request_w=rw, request_h=rh))
+    placed = TilePlan(
+        src_w=plan.src_w, src_h=plan.src_h, out_w=plan.out_w, out_h=plan.out_h,
+        tile_w=plan.tile_w, tile_h=plan.tile_h, overlap=plan.overlap,
+        rows=plan.rows, cols=plan.cols, tiles=tiles,
+    )
+    return placed, total
+
+
+def _cut_cost(spans: Sequence[Tuple[int, int]], profile: np.ndarray, length: int) -> float:
+    """How much text the interior ends of ``spans`` cut through."""
+    edge = _window_mean(profile, 3)
+    cuts = [s for s, _ in spans if s > 0] + [e for _, e in spans if e < length]
+    return float(sum(edge[p] for p in cuts))
 
 
 # ---------------------------------------------------------------- per tile
@@ -191,13 +364,24 @@ def _plausible(warp: np.ndarray, w: int, h: int, max_shift_ratio: float, max_zoo
     return abs(moved[0]) <= w * max_shift_ratio and abs(moved[1]) <= h * max_shift_ratio
 
 
+def _inner_mask(shape: Tuple[int, int], ratio: float = 0.06) -> np.ndarray:
+    """Everything but a band along the four edges, where the model handles cut content worst."""
+    h, w = shape
+    mask = np.zeros((h, w), np.uint8)
+    by, bx = int(round(h * ratio)), int(round(w * ratio))
+    mask[by:h - by, bx:w - bx] = 255
+    return mask
+
+
 def _feature_warp(ref_g: np.ndarray, tile_g: np.ndarray) -> Optional[np.ndarray]:
     """Affine ref->tile from SIFT matches; robust to large shifts and zoom."""
     try:
         sift = cv2.SIFT_create(nfeatures=4000)
     except (AttributeError, cv2.error):
         return None
-    kp_r, des_r = sift.detectAndCompute(ref_g, None)
+    # Matches are taken from the reference's interior: next to a cut the
+    # model stretches or finishes half-seen content, which reads as zoom.
+    kp_r, des_r = sift.detectAndCompute(ref_g, _inner_mask(ref_g.shape))
     kp_t, des_t = sift.detectAndCompute(tile_g, None)
     if des_r is None or des_t is None or len(kp_r) < 8 or len(kp_t) < 8:
         return None
@@ -219,7 +403,7 @@ def _ecc_warp(ref_g: np.ndarray, tile_g: np.ndarray, init: np.ndarray) -> Option
     try:
         _, warp = cv2.findTransformECC(
             blur(ref_g), blur(tile_g), warp, cv2.MOTION_AFFINE,
-            (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 100, 1e-5), None, 5,
+            (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 100, 1e-5), _inner_mask(ref_g.shape), 5,
         )
     except cv2.error:
         return None
@@ -250,7 +434,7 @@ def _local_flow(aligned: np.ndarray, reference: np.ndarray, max_ratio: float, mi
     if float(np.median(np.linalg.norm(flow, axis=2))) < min_median_px:
         return aligned
     gx, gy = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
-    return cv2.remap(aligned, gx + flow[..., 0], gy + flow[..., 1], cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)
+    return cv2.remap(aligned, gx + flow[..., 0], gy + flow[..., 1], cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
 
 
 def align_to_reference(
@@ -293,11 +477,15 @@ def align_to_reference(
         # GPT Image usually keeps the canvas; resampling a tile that is
         # already in place only softens it.
         return tile, True
-    aligned = cv2.warpAffine(
-        tile, full, (w, h),
-        flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
-        borderMode=cv2.BORDER_REFLECT,
-    )
+    flags = cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP
+    aligned = cv2.warpAffine(tile, full, (w, h), flags=flags, borderMode=cv2.BORDER_REPLICATE)
+    # Where the model's canvas does not reach (it zoomed in or shifted), take
+    # the original rather than a mirrored copy of the tile's edge: mirrored
+    # strokes read as stretched glyphs right where neighbouring tiles meet.
+    covered = cv2.warpAffine(np.ones((h, w), np.float32), full, (w, h), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+    outside = 1.0 - np.clip(covered, 0.0, 1.0)
+    if outside.any():
+        aligned = aligned * (1 - outside[..., None]) + reference * outside[..., None]
     if local:
         aligned = _local_flow(aligned, reference, max_ratio=0.03)
     return aligned, True
@@ -416,13 +604,34 @@ def match_colour(tile: np.ndarray, reference: np.ndarray, strength: float) -> np
 
 # ---------------------------------------------------------------- stitching
 
+# Seam costs are in summed RGB differences (0..765 per pixel).
+TEXT_NEAR_EDGE_COST = 200.0
+"""Per text pixel a seam would take from within ``edge_guard`` of its tile's cut."""
+TEXT_CROSS_COST = 40.0
+"""Per text pixel the seam itself runs through (prefer gaps between characters and lines)."""
 
-def _seam_mask(a: np.ndarray, b: np.ndarray, feather: float, ref: Optional[np.ndarray] = None) -> np.ndarray:
+
+def _seam_mask(
+    a: np.ndarray,
+    b: np.ndarray,
+    feather: float,
+    ref: Optional[np.ndarray] = None,
+    text: Optional[np.ndarray] = None,
+    edge_guard: int = 0,
+) -> np.ndarray:
     """Weights for ``b`` over a left/right overlap (``a`` left, ``b`` right).
 
     Finds the top-to-bottom path where the two tiles agree most (dynamic
     programming, as in image quilting), keeps the seam off the overlap edges,
     then softens it by ``feather`` px.
+
+    With ``text`` (the overlap's text mask) the seam also keeps text that sits
+    close to a tile's cut out of that tile: ``a`` ends at the overlap's right
+    edge and ``b`` starts at its left edge, and a model handed half a glyph
+    at its cut tends to stretch or finish it. Text within ``edge_guard`` px
+    of ``a``'s edge left of the seam, or of ``b``'s edge right of it, costs
+    for every such pixel in the row, so the path goes around those glyphs
+    through a gap and takes them from the tile that saw them whole.
     """
     h, ov = a.shape[:2]
     if ov <= 2:
@@ -432,6 +641,14 @@ def _seam_mask(a: np.ndarray, b: np.ndarray, feather: float, ref: Optional[np.nd
         # Prefer cutting where both tiles also agree with the original layout.
         diff += 0.5 * (np.abs(a - ref).sum(axis=2) + np.abs(b - ref).sum(axis=2))
     diff = cv2.blur(diff, (5, 5))
+    if text is not None and edge_guard > 0 and text.any():
+        col = np.arange(ov, dtype=np.float32)
+        risk_a = text * np.clip(1.0 - (ov - 1 - col) / edge_guard, 0.0, 1.0)[None, :]
+        risk_b = text * np.clip(1.0 - col / edge_guard, 0.0, 1.0)[None, :]
+        # Seam at column j: a supplies columns 0..j, b supplies j+1..ov-1.
+        take_a = np.cumsum(risk_a, axis=1)
+        take_b = risk_b.sum(axis=1, keepdims=True) - np.cumsum(risk_b, axis=1)
+        diff = diff + TEXT_NEAR_EDGE_COST * (take_a + take_b) + TEXT_CROSS_COST * text
     margin = min(ov // 2 - 1, max(2, int(math.ceil(feather * 2))))
     if margin > 0:
         diff[:, :margin] += 1e6
@@ -461,8 +678,18 @@ def _seam_mask(a: np.ndarray, b: np.ndarray, feather: float, ref: Optional[np.nd
     return mask
 
 
+TextLookup = Callable[[int, int], np.ndarray]
+"""``(start, end)`` along the strip -> its text mask over those columns (strip height x width)."""
+
+
 def _stitch_horizontal(
-    parts: Sequence[np.ndarray], xs: Sequence[int], width: int, feather: float, ref: Optional[np.ndarray] = None,
+    parts: Sequence[np.ndarray],
+    xs: Sequence[int],
+    width: int,
+    feather: float,
+    ref: Optional[np.ndarray] = None,
+    text: Optional[TextLookup] = None,
+    edge_guard: int = 0,
 ) -> np.ndarray:
     h = parts[0].shape[0]
     canvas = np.zeros((h, width, parts[0].shape[2]), np.float32)
@@ -472,35 +699,55 @@ def _stitch_horizontal(
         ov = max(0, end - x)
         if ov:
             ref_ov = ref[:, x:end] if ref is not None else None
-            mask = _seam_mask(canvas[:, x:end], part[:, :ov], feather, ref_ov)[..., None]
+            text_ov = text(x, end) if text is not None else None
+            mask = _seam_mask(canvas[:, x:end], part[:, :ov], feather, ref_ov, text_ov, edge_guard)[..., None]
             canvas[:, x:end] = canvas[:, x:end] * (1 - mask) + part[:, :ov] * mask
         canvas[:, x + ov:x + pw] = part[:, ov:]
         end = x + pw
     return canvas
 
 
+TextMask = Callable[[Tuple[int, int, int, int]], np.ndarray]
+"""Output-pixel box ``(x0, y0, x1, y1)`` -> text mask of that region (0/1, rows x columns)."""
+
+
 def stitch(
-    plan: TilePlan, tiles: Sequence[np.ndarray], feather: float = 6.0, reference: Optional[np.ndarray] = None,
+    plan: TilePlan,
+    tiles: Sequence[np.ndarray],
+    feather: float = 6.0,
+    reference: Optional[np.ndarray] = None,
+    text: Optional[TextMask] = None,
+    edge_guard: int = 0,
 ) -> np.ndarray:
     """Join tiles (in ``plan.tiles`` order) into the full output image.
 
-    With ``reference`` (the interpolated original) seams avoid places where a
-    tile departs from the original layout.
+    Each row is joined left to right (rows may place their columns
+    differently), then the rows top to bottom. With ``reference`` (the
+    interpolated original) seams avoid places where a tile departs from the
+    original layout; with ``text`` they keep glyphs near a tile's cut out of
+    that tile (see :func:`_seam_mask`).
     """
-    by_pos = {(t.row, t.col): arr for t, arr in zip(plan.tiles, tiles)}
-    xs = sorted({t.x for t in plan.tiles})
-    ys = sorted({t.y for t in plan.tiles})
-    row_ys = {t.row: t.y for t in plan.tiles}
-    strips = [
-        _stitch_horizontal(
-            [by_pos[(r, c)] for c in range(plan.cols)], xs, plan.out_w, feather,
-            reference[row_ys[r]:row_ys[r] + plan.tile_h] if reference is not None else None,
-        )
-        for r in range(plan.rows)
-    ]
+    rows: Dict[int, List[Tuple[Tile, np.ndarray]]] = {}
+    for tile, arr in zip(plan.tiles, tiles):
+        rows.setdefault(tile.row, []).append((tile, arr))
+    strips, ys = [], []
+    for r in sorted(rows):
+        row = sorted(rows[r], key=lambda item: item[0].x)
+        y0, h = row[0][0].y, row[0][0].h
+        lookup = None
+        if text is not None:
+            lookup = lambda x0, x1, y0=y0, h=h: text((x0, y0, x1, y0 + h))
+        strips.append(_stitch_horizontal(
+            [arr for _, arr in row], [t.x for t, _ in row], plan.out_w, feather,
+            reference[y0:y0 + h] if reference is not None else None, lookup, edge_guard,
+        ))
+        ys.append(y0)
     # Rows are joined the same way on transposed strips.
+    lookup_t = None
+    if text is not None:
+        lookup_t = lambda y0, y1: text((0, y0, plan.out_w, y1)).T
     joined = _stitch_horizontal(
         [s.transpose(1, 0, 2) for s in strips], ys, plan.out_h, feather,
-        reference.transpose(1, 0, 2) if reference is not None else None,
+        reference.transpose(1, 0, 2) if reference is not None else None, lookup_t, edge_guard,
     )
     return joined.transpose(1, 0, 2)
