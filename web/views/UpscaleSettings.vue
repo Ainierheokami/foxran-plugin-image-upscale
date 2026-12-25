@@ -106,6 +106,7 @@
         <label><span>JPG / WebP 质量</span><input v-model.number="cfg.jpeg_quality" type="number" min="50" max="100" @input="touch" /><small>{{ desc('jpeg_quality') }}</small></label>
         <label><span>PNG 大小上限（MB）</span><input v-model.number="cfg.max_output_mb" type="number" step="1" min="0" @input="touch" /><small>{{ desc('max_output_mb') }}</small></label>
         <label><span>保留放大记录（次）</span><input v-model.number="cfg.keep_jobs" type="number" min="0" @input="touch" /><small>{{ desc('keep_jobs') }} 记录存在 data/image_hd_upscale/jobs/。</small></label>
+        <label><span>模型原图保留（天）</span><input v-model.number="cfg.keep_raw_days" type="number" min="0" @input="touch" /><small>{{ desc('keep_raw_days') }}</small></label>
         <label class="ihu-switch ihu-wide"><span><b>保存调试切块</b><small>{{ desc('save_tiles') }} 效果不对时打开，把对应目录发给开发者排查。</small></span><input v-model="cfg.save_tiles" type="checkbox" @change="touch" /></label>
       </AdapterFormSection>
 

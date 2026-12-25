@@ -28,7 +28,7 @@ import numpy as np
 
 from .refine import Patch
 from .tiling import Tile, TilePlan, to_array, to_image
-from .upscale import TileOutcome, UpscaleResult
+from .upscale import Attempt, TileOutcome, UpscaleResult
 
 
 logger = setup_logger(__name__)
@@ -108,8 +108,12 @@ def save_job(
     fixes: Sequence[Tuple[str, str]] = (),
     job: Optional[Job] = None,
     keep: int = 0,
+    keep_raw_days: int = 0,
 ) -> Job:
-    """Record a run (or update ``job`` after a retry); with ``keep`` > 0, prune old runs beyond it."""
+    """Record a run (or update ``job`` after a retry); with ``keep`` > 0, prune old runs beyond it.
+
+    With ``keep_raw_days`` > 0 the model's own answers are kept too, and dropped after that many days.
+    """
     if job is None:
         root.mkdir(parents=True, exist_ok=True)
         job_id = secrets.token_hex(3)
@@ -155,7 +159,44 @@ def save_job(
     (job.directory / META).write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     if keep > 0:
         _prune(root, keep)
+    try:
+        if keep_raw_days > 0:
+            _save_attempts(job.directory / "raw", result.attempts)
+        _prune_raw(root, keep_raw_days)
+    except Exception as e:
+        logger.warning(f"[图片放大] 保存模型原图失败，不影响结果: {e}")
     return job
+
+
+def _save_attempts(directory: Path, attempts: Sequence[Attempt]) -> None:
+    """``raw/<run>/<tile>_<n>.<ext>`` as the model returned them, plus what was asked and how it compared."""
+    if not attempts:
+        return
+    folder = directory / f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(2)}"
+    folder.mkdir(parents=True)
+    count: Dict[str, int] = {}
+    listed = []
+    for attempt in attempts:
+        count[attempt.label] = number = count.get(attempt.label, 0) + 1
+        name = ""
+        if attempt.data:
+            suffix = "png" if attempt.data.startswith(b"\x89PNG") else "webp" if attempt.data[8:12] == b"WEBP" else "jpg"
+            name = f"{attempt.label}_{number}.{suffix}"
+            (folder / name).write_bytes(attempt.data)
+        listed.append({
+            "file": name, "tile": attempt.label, "attempt": number, "size": list(attempt.size), "aligned": attempt.aligned,
+            "deviation": round(attempt.deviation, 4), "error": attempt.error, "prompt": attempt.prompt,
+        })
+    (folder / "attempts.json").write_text(json.dumps(listed, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _prune_raw(root: Path, days: int) -> None:
+    if days <= 0:
+        return
+    oldest = time.time() - days * 86400
+    for run in root.glob("*/raw/*"):
+        if run.is_dir() and run.stat().st_mtime < oldest:
+            shutil.rmtree(run, ignore_errors=True)
 
 
 def _load(directory: Path) -> Optional[Job]:

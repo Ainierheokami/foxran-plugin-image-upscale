@@ -2,6 +2,8 @@
 
 import asyncio
 import importlib.util
+import json
+import os
 import sys
 from io import BytesIO
 from pathlib import Path
@@ -491,6 +493,86 @@ def test_corrections_reach_every_tile_and_survive_a_retry(tmp_path, monkeypatch)
     assert again.success, again.error
     # No second proofread; the saved corrections are reused.
     assert len(asked) == 1 and len(prompts) == 1 and "「做蠣启德」→「坐落启德」" in prompts[0]
+
+
+def _tool_with(tmp_path, monkeypatch, cfg, model, reply='{"text": "整张海报的全部文字", "fixes": []}'):
+    src = _poster()
+    monkeypatch.setattr(tool_mod, "JOBS_DIR", tmp_path / "jobs")
+    monkeypatch.setattr(tool_mod, "OUTPUT_DIR", tmp_path / "out")
+    monkeypatch.setattr(tool_mod, "load_config", lambda: cfg)
+
+    async def load(_raw, _ctx):
+        return src.copy()
+
+    async def vision(_messages):
+        return reply
+
+    monkeypatch.setattr(tool_mod, "_load_input", load)
+    monkeypatch.setattr(tool_mod, "_make_ask", lambda _cfg: vision)
+    prompts = []
+
+    async def recording(prompt, data, size):
+        prompts.append(prompt)
+        return await model(prompt, data, size)
+
+    monkeypatch.setattr(tool_mod, "_make_redraw", lambda _cfg: recording)
+    return tool_mod.ImageHDUpscaleTool(), type("Ctx", (), {"session_id": "s1"})(), prompts
+
+
+def test_whole_poster_text_never_reaches_a_tile(tmp_path, monkeypatch):
+    # 真实例子：切块带着整张海报的文案，模型照着文案另画了一整张海报
+    cfg = UpscaleConfig(tile_sizes=["1024x1024"], retries=0)
+    tool, ctx, prompts = _tool_with(tmp_path, monkeypatch, cfg, _fake_model(4))
+    copy = "【主标题】顺利获批 配图标签：真实原件 " * 10
+    assert asyncio.run(tool.execute(path="x.png", text_hint=copy, session_ctx=ctx)).success
+    assert prompts and not any("顺利获批" in p or "全部文字" in p for p in prompts)
+
+    # 没开校对时短句照带，长文案不带
+    cfg.proofread = False
+    prompts.clear()
+    asyncio.run(tool.execute(path="x.png", text_hint="坐落启德", session_ctx=ctx))
+    assert prompts and all("坐落启德" in p for p in prompts)
+    prompts.clear()
+    asyncio.run(tool.execute(path="x.png", text_hint=copy, session_ctx=ctx))
+    assert prompts and not any("顺利获批" in p for p in prompts)
+
+
+def test_new_text_on_a_retry_is_proofread_again(tmp_path, monkeypatch):
+    cfg = UpscaleConfig(tile_sizes=["1024x1024"], retries=0)
+    tool, ctx, prompts = _tool_with(tmp_path, monkeypatch, cfg, _fake_model(4))
+    asyncio.run(tool.execute(path="x.png", session_ctx=ctx))
+
+    async def vision(_messages):
+        return '{"text": "", "fixes": [{"from": "做落", "to": "坐落"}]}'
+
+    monkeypatch.setattr(tool_mod, "_make_ask", lambda _cfg: vision)
+    prompts.clear()
+    assert asyncio.run(tool.execute(retry_tiles="1-1", text_hint="坐落", session_ctx=ctx)).success
+    assert "「做落」→「坐落」" in prompts[0]
+
+
+def test_nothing_redrawn_is_reported_and_the_answers_are_kept(tmp_path, monkeypatch):
+    async def another_picture(_prompt, _data, _size):
+        noise = np.random.default_rng(1).integers(0, 255, (60, 80, 3), np.uint8)
+        buffer = BytesIO()
+        Image.fromarray(noise).resize((1199, 1312), Image.NEAREST).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+    cfg = UpscaleConfig(tile_sizes=["1024x1024"], retries=1, refine=False)
+    tool, ctx, prompts = _tool_with(tmp_path, monkeypatch, cfg, another_picture)
+    result = asyncio.run(tool.execute(path="x.png", session_ctx=ctx))
+    assert not result.success and "没有放大成功" in result.error and "/放大重试" in result.error
+    listed = list((tmp_path / "jobs").glob("*/raw/*/attempts.json"))
+    assert len(listed) == 1
+    attempts = json.loads(listed[0].read_text(encoding="utf-8"))
+    assert len(attempts) == len(prompts) and attempts[0]["size"] == [1199, 1312]
+    assert all((listed[0].parent / a["file"]).is_file() and a["prompt"] for a in attempts)
+
+    # 过期的只删模型原图，任务本身还能重试
+    old = listed[0].parent
+    os.utime(old, (1, 1))
+    jobs_mod._prune_raw(tmp_path / "jobs", 14)
+    assert not old.exists() and jobs_mod.list_jobs(tmp_path / "jobs")
 
 
 # --- settings API ------------------------------------------------------------------------

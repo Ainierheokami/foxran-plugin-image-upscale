@@ -27,6 +27,8 @@ logger = setup_logger(__name__)
 
 OUTPUT_DIR = TMP_DIR / "image_hd_upscale"
 JOBS_DIR = DATA_DIR / "image_hd_upscale" / "jobs"
+# 没有校对时，用户给的文字不超过这么长才写进每块的提示词；再长就像一份海报文案，模型会照着另画一张
+MAX_TILE_HINT = 80
 AUTO_RETRY = "auto"
 # "/放大 重试 2-3" reads as a retry too, not as text for the model.
 RETRY_TEXT = re.compile(r"^(?:重试|重画|重绘|retry)\s*(?P<labels>.*)$", re.IGNORECASE)
@@ -197,6 +199,14 @@ def describe(
     return "\n".join(lines)
 
 
+def describe_nothing(result: UpscaleResult, job_id: str = "") -> str:
+    """每块都退回了普通插值：图只是拉大，没有变清晰，直说。"""
+    lines = [f"这次没有放大成功：{len(result.tiles)} 块重绘后都和原图对不上，没有一块能用。"]
+    if job_id:
+        lines.append(f"任务号 {job_id}：可以发送 /放大重试 {job_id} 再画一次；模型画的原图留在任务目录的 raw 里，方便查原因。")
+    return "\n".join(lines)
+
+
 class ImageHDUpscaleTool(BaseTool):
     """Upscale an image by redrawing overlapping tiles with an image edit model."""
 
@@ -325,19 +335,23 @@ class ImageHDUpscaleTool(BaseTool):
 
         started = time.monotonic()
         fixes = list(fixes)
-        if job is None and cfg.proofread:
+        tile_hint = text_hint
+        if cfg.proofread and (job is None or text_hint != job.text_hint):
             await progress(2, "正在校对图中文字")
             checked = await try_proofread(image, _make_ask(cfg), text_hint)
             if checked is not None:
-                fixes = checked.fixes
-                text_hint = text_hint or checked.text
+                # 切块只需要知道哪几个字要改。带上全文，模型会照着文字另画一整张图
+                fixes, tile_hint = checked.fixes, ""
+        if len(tile_hint) > MAX_TILE_HINT:
+            logger.info(f"[图片放大] 给的文字有 {len(tile_hint)} 字，只用来校对，不写进切块的提示词")
+            tile_hint = ""
         try:
             result = await upscale(
                 image,
                 scale=scale,
                 cfg=cfg,
                 redraw=_make_redraw(cfg),
-                text_hint=text_hint,
+                text_hint=tile_hint,
                 progress=progress,
                 debug_dir=OUTPUT_DIR / "debug" / time.strftime("%Y%m%d-%H%M%S") if cfg.save_tiles else None,
                 plan=job.plan if job else None,
@@ -363,9 +377,12 @@ class ImageHDUpscaleTool(BaseTool):
                 save_job, JOBS_DIR,
                 source=image, result=result, output=path, text_hint=text_hint, fixes=fixes,
                 session_id=str(getattr(session_ctx, "session_id", "") or ""), job=job, keep=cfg.keep_jobs,
+                keep_raw_days=cfg.keep_raw_days,
             )
         except Exception as e:
             logger.warning(f"[图片放大] 保存放大记录失败，之后无法单独重试切块: {e}")
+        if result.nothing_redrawn:
+            return ToolResult(tool_name=self.name, success=False, error=describe_nothing(result, saved.id if saved else ""))
         summary = describe(
             result, image.size, time.monotonic() - started,
             job_id=saved.id if saved else "", retry=job is not None, fixes=fixes,

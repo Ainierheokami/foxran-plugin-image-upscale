@@ -92,6 +92,9 @@ prompt: ""
 # 保留最近多少次放大记录（原图和每块结果，存在 data/image_hd_upscale/jobs/，供 /放大重试 使用）；0 表示一直保留。
 keep_jobs: 0
 
+# 模型每次重绘返回的原图和用的提示词，保留多少天（在放大记录的 raw/ 里，用来查某一块为什么没用上）；0 表示不保存。
+keep_raw_days: 14
+
 # 调试用：把每块的模型原图、修正后结果和填补区域保存到 tmp/image_hd_upscale/debug/。
 save_tiles: false
 

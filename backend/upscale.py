@@ -74,6 +74,21 @@ FAILED = "failed"
 UNALIGNED = "unaligned"
 DEVIATED = "deviated"
 REDRAWN = "redrawn"
+# With this much of a tile restored from the original, nothing the model drew is left to see.
+NOTHING_KEPT = 0.9
+
+
+@dataclass
+class Attempt:
+    """One answer of the image model as it came back, kept to see why a tile was not used."""
+
+    label: str
+    prompt: str
+    data: bytes = field(default=b"", repr=False)
+    size: Tuple[int, int] = (0, 0)
+    aligned: bool = False
+    deviation: float = 1.0
+    error: str = ""
 
 
 @dataclass
@@ -108,6 +123,15 @@ class UpscaleResult:
     """Recut pieces of this run that failed or could not be aligned, so the first pass stayed there."""
     refine_skipped: int = 0
     """Error areas left alone because ``refine_max_tiles`` ran out."""
+    attempts: List[Attempt] = field(default_factory=list, repr=False)
+    """Every model answer of this run, recut pieces included."""
+
+    @property
+    def nothing_redrawn(self) -> bool:
+        """Whether the image is only an enlarged original: every tile fell back to interpolation."""
+        return bool(self.tiles) and not self.patches and all(
+            t.status in (FAILED, UNALIGNED) or t.patched >= NOTHING_KEPT for t in self.tiles.values()
+        )
 
     def _labels(self, status: str) -> List[str]:
         return [label for label, tile in self.tiles.items() if tile.status == status]
@@ -169,7 +193,7 @@ def build_prompt(
         )
     if text_hint:
         parts.append(
-            f"整张图里文字的正确内容如下，仅用于修正本块中出现的文字，本块没有的文字不要画进来：{text_hint}"
+            f"图里文字的正确内容如下，仅用于修正本块中出现的文字，本块没有的文字不要画进来：{text_hint}"
         )
     if extra:
         parts.append(extra)
@@ -212,6 +236,11 @@ def _finish(merged: np.ndarray, alpha: Optional[Image.Image]) -> Image.Image:
         output = output.convert("RGBA")
         output.putalpha(alpha.resize(output.size, Image.LANCZOS))
     return output
+
+
+def _tile_png(tile: np.ndarray, size: Tuple[int, int]) -> bytes:
+    image = to_image(tile)
+    return _png(image if image.size == size else image.resize(size, Image.LANCZOS))
 
 
 def _png(image: Image.Image) -> bytes:
@@ -282,6 +311,7 @@ async def upscale(
         await report(5, f"重绘第 {', '.join(tile_label(t) for t in targets)} 块（共 {plan.rows}×{plan.cols} 块）")
 
     semaphore = asyncio.Semaphore(max(1, cfg.max_concurrency))
+    attempts: List[Attempt] = []
     done = 0
     scale_factor = (plan.scale_x + plan.scale_y) / 2
     guard = edge_guard(text, scale_factor)
@@ -296,9 +326,10 @@ async def upscale(
         outcome = await _redraw_tile(
             tile,
             ref_arr[tile.y:tile.y + tile.h, tile.x:tile.x + tile.w],
-            lambda retry: build_prompt(plan, tile, text_hint, cfg.prompt, retry=failed_before or retry, fixes=fixes),
+            # 第一次没对上就不再带文字：模型可能照着文字另画了一张
+            lambda retry: build_prompt(plan, tile, "" if retry else text_hint, cfg.prompt, retry=failed_before or retry, fixes=fixes),
             label=label, cfg=cfg, redraw=redraw, scale=scale_factor, semaphore=semaphore,
-            debug_dir=debug_dir, fallback=cfg.fallback_on_failure,
+            debug_dir=debug_dir, fallback=cfg.fallback_on_failure, attempts=attempts,
         )
         done += 1
         await report(5 + int(80 * done / max(total, 1)), f"已完成 {done}/{total} 块")
@@ -323,7 +354,7 @@ async def upscale(
         merged, new, refine_failed, refine_skipped = await _refine(
             merged, ref_arr, plan, outcomes, focus=focus,
             cfg=cfg, redraw=redraw, text_hint=text_hint, fixes=fixes, scale=scale_factor,
-            semaphore=semaphore, debug_dir=debug_dir, report=report, text_mask=text_mask, guard=guard,
+            semaphore=semaphore, debug_dir=debug_dir, report=report, text_mask=text_mask, guard=guard, attempts=attempts,
         )
         patches += new
 
@@ -340,6 +371,7 @@ async def upscale(
         patches=patches,
         refine_failed=refine_failed,
         refine_skipped=refine_skipped,
+        attempts=attempts,
     )
 
 
@@ -355,6 +387,7 @@ async def _redraw_tile(
     semaphore: asyncio.Semaphore,
     debug_dir: Optional[Path],
     fallback: bool,
+    attempts: List[Attempt],
 ) -> TileOutcome:
     """Send one tile (or recut piece) to the model, keep the best attempt, register and patch it.
 
@@ -362,28 +395,30 @@ async def _redraw_tile(
     """
     # The model gets the interpolated tile at its request size, so it only
     # has to sharpen a canvas whose layout already matches the output.
-    source = to_image(ref_tile)
-    if (tile.request_w, tile.request_h) != source.size:
-        source = source.resize((tile.request_w, tile.request_h), Image.LANCZOS)
-    payload = _png(source)
+    payload = await asyncio.to_thread(_tile_png, ref_tile, (tile.request_w, tile.request_h))
     whole = [(0, 0, tile.w, tile.h)]
 
     best: Optional[TileCandidate] = None
     last_error: Optional[Exception] = None
     async with semaphore:
         for attempt in range(max(0, cfg.retries) + 1):
+            record = Attempt(label=label, prompt=prompt_for(attempt > 0))
+            attempts.append(record)
             try:
-                data = await redraw(prompt_for(attempt > 0), payload, tile.request_size)
+                record.data = data = await redraw(record.prompt, payload, tile.request_size)
                 with Image.open(BytesIO(data)) as out:
+                    record.size = out.size
                     out = out.convert("RGB")
                     if out.size != (tile.w, tile.h):
                         out = out.resize((tile.w, tile.h), Image.LANCZOS)
                     raw = to_array(out)
             except Exception as e:
                 last_error = e
+                record.error = str(e)[:500]
                 logger.warning(f"[图片放大] 切块 {label} 第 {attempt + 1} 次重绘失败: {e}")
                 continue
             candidate = await asyncio.to_thread(_postprocess, raw, ref_tile, cfg, scale)
+            record.aligned, record.deviation = candidate.aligned, candidate.deviation
             if debug_dir is not None:
                 await asyncio.to_thread(_save_debug, debug_dir, f"{label}_try{attempt + 1}", raw, candidate)
             if best is None or candidate.score < best.score:
@@ -393,6 +428,7 @@ async def _redraw_tile(
             logger.info(
                 f"[图片放大] 切块 {label} 第 {attempt + 1} 次重绘与原图偏差 {candidate.deviation:.0%}"
                 f"{'' if candidate.aligned else '，无法对齐'}"
+                f"（要 {tile.request_size}，返回 {record.size[0]}x{record.size[1]}）"
             )
 
     if best is None:
@@ -468,6 +504,7 @@ async def _refine(
     report: Progress,
     text_mask: Optional[Callable[[Box], np.ndarray]] = None,
     guard: int = 0,
+    attempts: List[Attempt],
 ) -> Tuple[np.ndarray, List[Patch], int, int]:
     """Recut the first pass's error areas locally and blend the new pieces in.
 
@@ -521,9 +558,9 @@ async def _refine(
             piece,
             ref_arr[y0:y1, x0:x1],
             # The first grid already got this area wrong: use the stronger prompt from the start.
-            lambda retry: build_prompt(plan, piece, text_hint, cfg.prompt, retry=True, fixes=fixes, where=where),
+            lambda retry: build_prompt(plan, piece, "" if retry else text_hint, cfg.prompt, retry=True, fixes=fixes, where=where),
             label=f"fix{index + 1}", cfg=cfg, redraw=redraw, scale=scale, semaphore=semaphore,
-            debug_dir=debug_dir, fallback=True,
+            debug_dir=debug_dir, fallback=True, attempts=attempts,
         )
 
     results = await asyncio.gather(*(run(i, box) for i, (_, box, _) in enumerate(jobs)))

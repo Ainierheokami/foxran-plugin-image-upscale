@@ -59,6 +59,7 @@ class UpscaleConfig(BaseModel):
     proofread_model: str = Field("", description="校对用的视觉模型名（models.yaml）；留空按 vision 标签选。")
     prompt: str = Field("", description="附加在每块提示词末尾的自定义要求。")
     keep_jobs: int = Field(0, description="保留最近多少次放大记录（原图和各块结果，用于 /放大重试）；0 表示一直保留。")
+    keep_raw_days: int = Field(14, description="模型每次重绘返回的原图和用的提示词保留多少天，用来查为什么没用上；0 表示不保存。")
     save_tiles: bool = Field(False, description="调试用：把每块的模型原图、修正后结果和填补区域保存到 tmp/image_hd_upscale/debug/。")
     output_format: str = Field("png", description="输出格式：png / jpg / webp。")
     jpeg_quality: int = Field(95, description="jpg / webp 质量。")
