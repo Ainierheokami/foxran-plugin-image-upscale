@@ -575,6 +575,27 @@ def test_nothing_redrawn_is_reported_and_the_answers_are_kept(tmp_path, monkeypa
     assert not old.exists() and jobs_mod.list_jobs(tmp_path / "jobs")
 
 
+def test_tiles_on_different_whites_join_without_a_step():
+    src = Image.new("RGB", (900, 500), (255, 252, 246))
+    draw = ImageDraw.Draw(src)
+    for y in range(40, 480, 60):
+        draw.rectangle((60, y, 200, y + 14), fill=(30, 30, 30))
+        draw.rectangle((640, y, 820, y + 14), fill=(30, 30, 30))
+    plan = tiling.plan_tiles(900, 500, 2.0, ["1024x1024"], 0.15)
+    ref = tiling.to_array(src.resize((plan.out_w, plan.out_h), Image.LANCZOS))
+    tiles = [ref[t.y:t.y + t.h, t.x:t.x + t.w] - (8 if n % 2 else 0) for n, t in enumerate(plan.tiles)]
+    assert len(tiles) >= 2
+
+    def steepest(canvas):
+        return float(np.abs(np.diff(canvas[600:616, 500:1200].mean((0, 2)))).max())  # 一段没有字的底色
+
+    assert steepest(tiling.stitch(plan, tiles, 6.0, ref)) > 0.3
+    joined, _tone = upscale_mod._join(plan, tiles, 6.0, ref, None, 0, 2.0)
+    assert steepest(joined) < 0.12
+    # 笔画还是硬拼，没有被抹开
+    assert float(joined[90:100, 200:300].mean()) < 60
+
+
 # --- settings API ------------------------------------------------------------------------
 
 api_mod = sys.modules[f"{pkg.__name__}.backend.api"]

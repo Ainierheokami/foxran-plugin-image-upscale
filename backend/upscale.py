@@ -11,7 +11,7 @@ import math
 from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
-from typing import Awaitable, Callable, Collection, Dict, List, Optional, Sequence, Tuple
+from typing import Awaitable, Callable, Collection, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
@@ -47,7 +47,9 @@ from .tiling import (
     deviation_mask,
     match_colour,
     plan_tiles,
+    blend_tones,
     stitch,
+    tone_offset,
     to_array,
     to_image,
 )
@@ -230,6 +232,35 @@ def choose_scale(
         scale, reduced = max(1.0, round(scale - 0.25, 2)), True
 
 
+TONE_SIGMA = 24.0  # 原图像素；远大于笔画，只管底色明暗
+
+
+def _join(
+    plan: TilePlan, images: Sequence[np.ndarray], feather: float, reference: np.ndarray,
+    text: Optional[Callable[[Box], np.ndarray]], guard: int, scale: float,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Stitch the tiles with their tone taken out, then put one blended tone back. Returns (canvas, tone)."""
+    level: List[np.ndarray] = []
+
+    def offsets() -> Iterator[np.ndarray]:  # 一次只留一块的底色，大图时省几百 MB
+        for t, image in zip(plan.tiles, images):
+            offset = tone_offset(image, reference[t.y:t.y + t.h, t.x:t.x + t.w], TONE_SIGMA * scale)
+            level.append(image - offset)
+            yield offset
+
+    tone = blend_tones(plan, offsets())
+    canvas = stitch(plan, level, feather, reference, text, guard)
+    canvas += tone
+    return canvas, tone
+
+
+def _settle(patch: Patch, reference: np.ndarray, tone: np.ndarray, scale: float) -> None:
+    """Give a recut piece the tone of the canvas around it."""
+    x0, y0, x1, y1 = patch.box
+    offset = tone_offset(patch.image, reference[y0:y1, x0:x1], TONE_SIGMA * scale)
+    patch.image = patch.image - offset + tone[y0:y1, x0:x1]
+
+
 def _finish(merged: np.ndarray, alpha: Optional[Image.Image]) -> Image.Image:
     output = to_image(merged)
     if alpha is not None:
@@ -338,8 +369,8 @@ async def upscale(
     fresh = dict(zip((tile_label(t) for t in targets), await asyncio.gather(*(run(t) for t in targets))))
     outcomes = {tile_label(t): fresh.get(tile_label(t)) or previous[tile_label(t)] for t in plan.tiles}
     await report(86, "正在拼接")
-    merged = await asyncio.to_thread(
-        stitch, plan, [o.image for o in outcomes.values()], cfg.seam_feather, ref_arr, text_mask, guard,
+    merged, tone = await asyncio.to_thread(
+        _join, plan, [o.image for o in outcomes.values()], cfg.seam_feather, ref_arr, text_mask, guard, scale_factor,
     )
 
     patches: List[Patch] = []
@@ -350,11 +381,13 @@ async def upscale(
             focus = [(t.x, t.y, t.x + t.w, t.y + t.h) for t in targets]
             patches = [p for p in previous_patches if not any(intersect(p.box, f) for f in focus)]
             for patch in patches:
+                _settle(patch, ref_arr, tone, scale_factor)
                 merged = apply_patch(merged, patch)
         merged, new, refine_failed, refine_skipped = await _refine(
             merged, ref_arr, plan, outcomes, focus=focus,
             cfg=cfg, redraw=redraw, text_hint=text_hint, fixes=fixes, scale=scale_factor,
             semaphore=semaphore, debug_dir=debug_dir, report=report, text_mask=text_mask, guard=guard, attempts=attempts,
+            tone=tone,
         )
         patches += new
 
@@ -505,6 +538,7 @@ async def _refine(
     text_mask: Optional[Callable[[Box], np.ndarray]] = None,
     guard: int = 0,
     attempts: List[Attempt],
+    tone: np.ndarray,
 ) -> Tuple[np.ndarray, List[Patch], int, int]:
     """Recut the first pass's error areas locally and blend the new pieces in.
 
@@ -575,6 +609,7 @@ async def _refine(
             blend,
         )
         patch = Patch(box=box, error=error, image=outcome.image, alpha=alpha)
+        _settle(patch, ref_arr, tone, scale)
         merged = apply_patch(merged, patch)
         patches.append(patch)
     logger.info(f"[图片放大] 局部重绘 {len(jobs)} 块，用上 {len(patches)} 块，失败 {failed} 块")

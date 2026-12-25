@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -709,6 +709,48 @@ def _stitch_horizontal(
 
 TextMask = Callable[[Tuple[int, int, int, int]], np.ndarray]
 """Output-pixel box ``(x0, y0, x1, y1)`` -> text mask of that region (0/1, rows x columns)."""
+
+
+def tone_offset(tile: np.ndarray, reference: np.ndarray, sigma: float) -> np.ndarray:
+    """How much brighter or darker, on a scale far above glyphs, a tile is than the original."""
+    h, w = reference.shape[:2]
+    small = (max(1, round(w / 8)), max(1, round(h / 8)))
+    offset = cv2.resize(tile - reference, small, interpolation=cv2.INTER_AREA)
+    offset = cv2.GaussianBlur(offset, (0, 0), max(1.0, sigma / 8), borderType=cv2.BORDER_REPLICATE)
+    return cv2.resize(offset, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
+def blend_tones(plan: TilePlan, offsets: Iterable[np.ndarray]) -> np.ndarray:
+    """One smooth tone for the whole canvas: tiles fade into each other over their full overlap.
+
+    Every tile is drawn on a slightly different white. Glyphs need a hard
+    seam (a wide one shows them twice), but on a flat background that hard
+    seam is a visible step; the tone alone can be blended as wide as the
+    tiles overlap.
+    """
+    total = np.zeros((plan.out_h, plan.out_w, 3), np.float32)
+    weights = np.zeros((plan.out_h, plan.out_w, 1), np.float32)
+
+    def ramp(n: int, fade_in: bool, fade_out: bool) -> np.ndarray:
+        reach = max(1, min(plan.overlap, n // 2))
+        pos = np.arange(n, dtype=np.float32) + 0.5
+        r = np.ones(n, np.float32)
+        if fade_in:
+            r = np.minimum(r, pos / reach)
+        if fade_out:
+            r = np.minimum(r, (n - pos) / reach)
+        return r
+
+    for tile, offset in zip(plan.tiles, offsets):
+        weight = (
+            ramp(tile.h, tile.y > 0, tile.y + tile.h < plan.out_h)[:, None]
+            * ramp(tile.w, tile.x > 0, tile.x + tile.w < plan.out_w)[None, :]
+        )[..., None]
+        area = (slice(tile.y, tile.y + tile.h), slice(tile.x, tile.x + tile.w))
+        total[area] += offset * weight
+        weights[area] += weight
+    total /= np.maximum(weights, 1e-6)
+    return total
 
 
 def stitch(
